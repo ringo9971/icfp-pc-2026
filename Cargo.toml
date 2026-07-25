@@ -1,0 +1,25 @@
+[package]
+name = "icfp-pc_2026"
+version = "0.1.0"
+edition = "2024"
+
+# dependencies added to new project
+[dependencies]
+proconio = "0.4.5"
+ac-library-rs = "0.1.1"
+itertools = "0.11.0"
+
+rand = { version = "=0.8.5", features = ["small_rng", "min_const_gen"] }
+getrandom = { version = "=0.2.10" }
+rand_chacha = { version = "=0.3.1" }
+rand_core = { version = "=0.6.4" }
+rand_hc = { version = "=0.3.2" }
+rand_pcg = { version = "=0.3.1" }
+rustc-hash={ version="1.1.0" }
+rand_distr = { version = "=0.4.3" }
+
+ordered-float = { version = "=3.7.0"}
+
+[profile.release]
+lto = true
+panic = 'abort'
