@@ -3,19 +3,22 @@ use std::time::{Duration, Instant};
 fn main() {
     let s = r#"1996: Philadelphia, PA, USA "Optimality and inefficiency: What isn't a cost model of the lambda calculus?" (Julia Lawall and Harry Mairson); 1997: Amsterdam, Netherlands "Functional reactive animation" (Conal Elliott and Paul Hudak); 1998: Baltimore, MD, USA "Cayenne - a language with dependent types" (Lennart Augustsson); 1999: Paris, France "Haskell and XML: Generic combinators or type-based translation?" (Malcolm Wallace and Colin Runciman); 2000: Montreal, Canada "QuickCheck: a lightweight tool for random testing of Haskell programs" (Koen Claessen and John Hughes); 2001: Florence, Italy "Recursive Structures for Standard ML" (Claudio Russo); 2002: Pittsburgh, PA, USA "Contracts for higher-order functions" (Robert Findler and Matthias Felleisen); 2003: Uppsala, Sweden "MLF: Raising ML to the Power of System F" (Didier Le Botlan and Didier Remy); 2004: Snowbird, UT, USA "Scrap More Boilerplate: Reflection, Zips, and Generalised Casts" (Ralf Lammel and Simon Peyton Jones); 2005: Tallinn, Estonia "Associated Type Synonyms" (Manuel M. T. Chakravarty, Gabriele Keller, and Simon Peyton Jones); 2006: Portland, OR, USA "Simple unification-based type inference for GADTs" (Simon Peyton Jones, Dimitrios Vytiniotis, Stephanie Weirich, and Geoffrey Washburn); 2007: Freiburg, Germany "Ott: Effective Tool Support for the Working Semanticist" (Peter Sewell, Francesco Zappa Nardelli, Scott Owens, Gilles Peskine, Thomas Ridge, Susmit Sarkar, and Rok Strnisa); 2008: Victoria, BC, Canada "Parametric higher-order abstract syntax for mechanized semantics" (Adam Chlipala); 2009: Edinburgh, UK "Runtime Support for Multicore Haskell" (Simon Marlow, Simon Peyton Jones, and Satnam Singh); 2010: Baltimore, MD, USA "Abstracting abstract machines" (David Van Horn and Matthew Might); 2011: Tokyo, Japan "Frenetic: a network programming language" (Nate Foster, Rob Harrison, Michael Freedman, Christopher Monsanto, Jennifer Rexford, Alex Story, and David Walker); 2012: Copenhagen, Denmark "Addressing covert termination and timing channels in concurrent information flow systems" (Deian Stefan, Alejandro Russo, Pablo Buiras, Amit Levy, John C. Mitchell and David Mazieres); 2013: Boston, MA, USA "Handlers in Action" (Ohad Kammar, Sam Lindley, and Nicolas Oury); 2014: Gothenburg, Sweden "Refinement Types for Haskell" (Niki Vazou, Eric L. Seidel, Ranjit Jhala, Dimitrios Vytiniotis, and Simon Peyton-Jones); 2015: Vancouver, BC, Canada "1ML - core and modules united (F-ing first-class modules)" (Andreas Rossberg); 2016: Nara, Japan; 2017: Oxford, UK; 2018: St. Louis, MO, USA; 2019: Berlin, Germany; 2020: Jersey City, NJ, USA (virtual); 2021: Daejeon, South Korea (virtual); 2022: Ljubljana, Slovenia; 2023: Seattle, WA, USA; 2024: Milan, Italy; 2025: Singapore, Singapore; 2026: Indianapolis, IN, USA"#;
 
-    let tokens = parse_tokens(s);
+    let codes: Vec<u32> = s.chars().map(|c| c as u32).collect();
+    let ops = optimal_ops(&codes);
+    let tokens: Vec<Tok> = ops
+        .into_iter()
+        .map(|op| match op {
+            Op::Load(v) => Tok::Num(v.to_string()),
+            Op::M => Tok::Cmd('M'),
+            Op::W => Tok::Cmd('W'),
+            Op::S => Tok::Cmd('s'),
+        })
+        .collect();
 
-    // Total wall-clock budget for the optimizer.
-    let budget = Duration::from_secs(12);
+    let budget = Duration::from_secs(15);
     let (width, pads, height) = search_best(&tokens, budget);
     let score = height.max(width + 3);
-    eprintln!(
-        "chosen width={} height={} score={} (num tokens={})",
-        width,
-        height,
-        score,
-        pads.len()
-    );
+    eprintln!("chosen width={} height={} score={}", width, height, score);
 
     let mut grid_chars: Vec<Vec<char>> = Vec::with_capacity(height);
     let mut scratch = vec![0u32; width];
@@ -26,40 +29,149 @@ fn main() {
         .map(|r| r.into_iter().collect())
         .collect();
     let answer = add_border(&grid);
-
     println!("{}", answer.join("\n"));
 }
 
+// =====================================================================
+// Part 1: cheapest instruction sequence using the two-hand (A/B) machine
+// (unchanged from before -- see the writeup in the previous message for
+// why only two transitions per DP state are needed).
+// =====================================================================
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Load(u32),
+    M,
+    W,
+    S,
+}
+
+fn digit_len(v: u32) -> usize {
+    v.to_string().len()
+}
+
+fn optimal_ops(codes: &[u32]) -> Vec<Op> {
+    let mut alphabet: Vec<u32> = codes.to_vec();
+    alphabet.push(0);
+    alphabet.sort_unstable();
+    alphabet.dedup();
+    let k = alphabet.len();
+    let idx_of = |v: u32| -> usize { alphabet.binary_search(&v).unwrap() };
+
+    let zero_idx = idx_of(0);
+    let n = codes.len();
+
+    const INF: u32 = u32::MAX / 2;
+    let mut cost = vec![INF; k * k];
+    cost[zero_idx * k + zero_idx] = 0;
+
+    let mut history: Vec<Vec<(u32, u8)>> = Vec::with_capacity(n);
+
+    for &code in codes {
+        let xi = idx_of(code) as u32;
+        let len_x = digit_len(code) as u32;
+
+        let mut next_cost = vec![INF; k * k];
+        let mut next_hist = vec![(0u32, 0u8); k * k];
+
+        for a in 0..k {
+            for b in 0..k {
+                let cur = cost[a * k + b];
+                if cur >= INF {
+                    continue;
+                }
+                let state = (a * k + b) as u32;
+
+                let c1 = cur + if a as u32 == xi { 1 } else { len_x + 1 };
+                let ns1 = xi as usize * k + b;
+                if c1 < next_cost[ns1] {
+                    next_cost[ns1] = c1;
+                    next_hist[ns1] = (state, 0);
+                }
+
+                let c2 = cur + if b as u32 == xi { 2 } else { len_x + 2 };
+                let ns2 = xi as usize * k + a;
+                if c2 < next_cost[ns2] {
+                    next_cost[ns2] = c2;
+                    next_hist[ns2] = (state, 1);
+                }
+            }
+        }
+
+        cost = next_cost;
+        history.push(next_hist);
+    }
+
+    let (mut state, best_cost) = cost
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, c)| *c)
+        .map(|(s, c)| (s as u32, *c))
+        .unwrap();
+    eprintln!(
+        "DP: n={} distinct_codes={} optimal_instruction_chars(pre-backtick)={}",
+        n, k, best_cost
+    );
+
+    let mut choices: Vec<u8> = Vec::with_capacity(n);
+    let mut states: Vec<u32> = Vec::with_capacity(n + 1);
+    states.push(state);
+    for step in (0..n).rev() {
+        let (prev, choice) = history[step][state as usize];
+        choices.push(choice);
+        state = prev;
+        states.push(state);
+    }
+    choices.reverse();
+    states.reverse();
+
+    let mut ops = Vec::new();
+    for (i, &code) in codes.iter().enumerate() {
+        let prev = states[i];
+        let a_prev = alphabet[(prev as usize) / k];
+        let b_prev = alphabet[(prev as usize) % k];
+        let choice = choices[i];
+        if choice == 0 {
+            if a_prev == code {
+                ops.push(Op::S);
+            } else {
+                ops.push(Op::Load(code));
+                ops.push(Op::S);
+            }
+        } else if b_prev == code {
+            ops.push(Op::W);
+            ops.push(Op::S);
+        } else {
+            ops.push(Op::M);
+            ops.push(Op::Load(code));
+            ops.push(Op::S);
+        }
+    }
+    ops
+}
+
+// =====================================================================
+// Part 2: pack the op sequence into a boustrophedon grid.
+//
+// Numbers ARE wrapped in backticks again (`` `123` ``), and backticks are
+// interpreted vertically as well as horizontally. So exactly as before,
+// any bare single-character command -- `s`, `M`, or `W` -- must never
+// land on a column whose accumulated backtick count (looking only at
+// rows above) is odd, or it would sit inside an unterminated vertical
+// `` ` `` literal. Digits themselves are always safe inside backticks,
+// so only Cmd tokens need the parity check + padding trick.
+// =====================================================================
 #[derive(Clone)]
 enum Tok {
     /// A `` `123` `` literal, stored as just the digit string.
     Num(String),
-    /// A plain `s` (send) instruction.
-    S,
-}
-
-fn parse_tokens(s: &str) -> Vec<Tok> {
-    let mut toks = Vec::new();
-    let mut prev = None;
-    for c in s.chars() {
-        if prev != Some(c) {
-            toks.push(Tok::Num((c as u8).to_string()));
-            prev = Some(c);
-        }
-        toks.push(Tok::S);
-    }
-    toks
+    /// A single bare command character: `s`, `M`, or `W`.
+    Cmd(char),
 }
 
 fn num_token_count(tokens: &[Tok]) -> usize {
     tokens.iter().filter(|t| matches!(t, Tok::Num(_))).count()
 }
 
-/// Build the on-page characters for a number token: `` ` `` + digits + pad
-/// spaces + `` ` ``, mirrored for right-to-left rows. Spaces inside a
-/// backtick literal are ignored by the interpreter, so `pad` extra spaces
-/// don't change the value -- they only change which column the closing
-/// backtick (and everything after it) ends up in.
 fn build_visual(digits: &str, pad: usize, is_ltr: bool) -> Vec<char> {
     let mut v: Vec<char> = Vec::with_capacity(digits.len() + 2 + pad);
     v.push('`');
@@ -91,12 +203,6 @@ fn push_row(grid: &mut Vec<Vec<char>>, content: &[char], row_idx: usize, width: 
 
 /// Core layout engine, shared by the optimizer (fast path, `grid_out =
 /// None`) and the final materialization step (`grid_out = Some(..)`).
-/// Returns the number of content rows the layout takes.
-///
-/// `pads[j]` is the number of extra spaces inserted into the j-th number
-/// token encountered. `col_backticks` is scratch space (len == width),
-/// reused across calls by the optimizer to avoid reallocating; it is
-/// reset to zero at the start of every call.
 fn run(
     tokens: &[Tok],
     pads: &[u8],
@@ -126,18 +232,17 @@ fn run(
         let is_ltr = row_idx % 2 == 0;
 
         match &tokens[i] {
-            Tok::S => {
+            Tok::Cmd(ch) => {
                 let content_idx = if is_ltr { pos } else { content_width - 1 - pos };
                 let column = content_idx + 1;
                 if col_backticks[column] % 2 == 0 {
                     if grid_out.is_some() {
-                        content[content_idx] = 's';
+                        content[content_idx] = *ch;
                     }
                     pos += 1;
                     i += 1;
                 } else {
-                    // Would land inside an (as far as this simplified
-                    // check can tell) open vertical backtick literal:
+                    // Would land inside an open vertical backtick literal:
                     // leave a space and retry at the next column.
                     if grid_out.is_some() {
                         content[content_idx] = ' ';
@@ -151,20 +256,8 @@ fn run(
                 let token_len = base_len + pad;
 
                 if token_len > content_width {
-                    // Degenerate: doesn't fit even on a fresh row. Ignore
-                    // the requested padding and let it overflow rather
-                    // than loop forever; the search never keeps widths
-                    // this narrow anyway.
-                    let base_len = digits.len() + 2;
                     let placed_len = base_len.min(content_width.saturating_sub(pos));
                     let start = if is_ltr { pos } else { 0 };
-                    // A number token is always `` ` ...stuff... ` `` --
-                    // whether or not we reverse it for a right-to-left
-                    // row, the backticks stay at the very first and very
-                    // last column of its span. So we only ever need to
-                    // touch those two columns, never the digits in
-                    // between -- no need to materialize the token text
-                    // unless we're also writing the visible grid.
                     if placed_len > 0 {
                         col_backticks[start + 1] += 1;
                         col_backticks[start + placed_len] += 1;
@@ -187,8 +280,6 @@ fn run(
                     } else {
                         content_width - pos - token_len
                     };
-                    // Same shortcut as above: only the span's first and
-                    // last columns are backticks.
                     col_backticks[start_content_idx + 1] += 1;
                     col_backticks[start_content_idx + token_len] += 1;
                     if grid_out.is_some() {
@@ -201,8 +292,6 @@ fn run(
                     pad_idx += 1;
                     i += 1;
                 } else {
-                    // Doesn't fit in what's left of this row: end the row
-                    // here without consuming the token.
                     pos = content_width;
                 }
             }
@@ -230,12 +319,10 @@ fn run(
     row_idx
 }
 
-/// Construction heuristic: walk the tokens once, and whenever a number
-/// token is immediately followed by an `s`, pick the smallest padding
-/// (0..=max_pad) that lands that `s` on an already-even-parity column, so
-/// no reactive filler space is needed for it. This only looks one token
-/// ahead, but it's cheap and gives simulated annealing a much better
-/// starting point than "no padding at all".
+/// Construction heuristic: whenever a number token is directly followed
+/// by a run of bare command characters (`s`/`M`/`W`), pick the smallest
+/// padding that minimizes how many of them would land on a bad-parity
+/// column.
 fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
     let n = num_token_count(tokens);
     let mut pads = vec![0u8; n];
@@ -253,24 +340,22 @@ fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
     while i < tokens.len() {
         let is_ltr = row_idx % 2 == 0;
         match &tokens[i] {
-            Tok::S => {
+            Tok::Cmd(_) => {
                 let content_idx = if is_ltr { pos } else { content_width - 1 - pos };
                 let column = content_idx + 1;
                 pos += 1;
                 if col_backticks[column] % 2 == 0 {
                     i += 1;
                 }
-                // else: reactive filler, retry this `s` next loop
             }
             Tok::Num(digits) => {
                 let base_len = digits.len() + 2;
                 let mut chosen_pad = 0u8;
 
-                // Count how many `s` tokens directly follow this number
-                // token (this is the common "`code` s s s ..." run for a
-                // repeated character).
                 let mut run_len = 0usize;
-                while i + 1 + run_len < tokens.len() && matches!(tokens[i + 1 + run_len], Tok::S) {
+                while i + 1 + run_len < tokens.len()
+                    && matches!(tokens[i + 1 + run_len], Tok::Cmd(_))
+                {
                     run_len += 1;
                     if run_len >= 64 {
                         break;
@@ -287,12 +372,8 @@ fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
                         }
                         let next_pos = pos + len;
                         if next_pos >= content_width {
-                            // whole run pushed to a fresh row; not
-                            // evaluable from here, treat as neutral.
                             continue;
                         }
-                        // Count conflicts across as much of the run as
-                        // still fits in this row.
                         let mut conflicts = 0usize;
                         let mut p = next_pos;
                         let mut checked = 0usize;
@@ -305,8 +386,6 @@ fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
                             p += 1;
                             checked += 1;
                         }
-                        // Prefer fewer conflicts; break ties by smaller
-                        // padding (less wasted space).
                         if conflicts < best_conflicts
                             || (conflicts == best_conflicts && len < best_len_used)
                         {
@@ -355,7 +434,6 @@ fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
     pads
 }
 
-/// Tiny xorshift64* PRNG so we don't need an external crate.
 struct Rng(u64);
 impl Rng {
     fn new(seed: u64) -> Self {
@@ -377,8 +455,6 @@ impl Rng {
     }
 }
 
-/// Simulated annealing over the padding vector for a fixed width.
-/// Objective: minimize the resulting number of content rows.
 fn anneal(
     tokens: &[Tok],
     width: usize,
@@ -416,19 +492,14 @@ fn anneal(
         let frac = (start.elapsed().as_secs_f64() / total).min(1.0);
         let temp = t0 * (t1 / t0).powf(frac);
 
-        // Mix small single-token tweaks (fine local polish) with bigger
-        // block resamples (needed to escape local optima: changing one
-        // token's padding only shifts things until the next natural row
-        // break "reabsorbs" the shift, so isolated single-token moves
-        // often can't reach a genuinely different layout).
         let use_block = rng.next_f64() < 0.5;
 
         if use_block {
             let block_len = 4 + rng.next_usize(60);
-            let start = rng.next_usize(n);
-            let end = (start + block_len).min(n);
-            let saved: Vec<u8> = pads[start..end].to_vec();
-            for k in start..end {
+            let start_i = rng.next_usize(n);
+            let end_i = (start_i + block_len).min(n);
+            let saved: Vec<u8> = pads[start_i..end_i].to_vec();
+            for k in start_i..end_i {
                 pads[k] = rng.next_usize(max_pad as usize + 1) as u8;
             }
 
@@ -447,7 +518,7 @@ fn anneal(
                     best_pads = pads.clone();
                 }
             } else {
-                pads[start..end].copy_from_slice(&saved);
+                pads[start_i..end_i].copy_from_slice(&saved);
             }
         } else {
             let j = rng.next_usize(n);
@@ -482,9 +553,6 @@ fn anneal(
     (best_pads, best_height)
 }
 
-/// Outer search: shortlist candidate widths with the cheap greedy
-/// construction, then spend the remaining time budget running simulated
-/// annealing on the most promising ones.
 fn search_best(tokens: &[Tok], total_budget: Duration) -> (usize, Vec<u8>, usize) {
     let max_pad: u8 = 4;
 
@@ -492,14 +560,14 @@ fn search_best(tokens: &[Tok], total_budget: Duration) -> (usize, Vec<u8>, usize
         .iter()
         .map(|t| match t {
             Tok::Num(d) => d.len() + 2,
-            Tok::S => 1,
+            Tok::Cmd(_) => 1,
         })
         .sum();
     let ideal = (total_chars as f64).sqrt().round() as usize;
     let lo = ideal.saturating_sub(25).max(8);
     let hi = ideal + 35;
 
-    let mut scored: Vec<(usize, usize, Vec<u8>, usize)> = Vec::new(); // score, width, pads, height
+    let mut scored: Vec<(usize, usize, Vec<u8>, usize)> = Vec::new();
     for width in lo..=hi {
         let pads = greedy_pads(tokens, width, max_pad);
         let mut cb = vec![0u32; width];
