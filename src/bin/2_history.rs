@@ -14,14 +14,27 @@ fn main() {
         })
         .collect();
 
-    let budget = Duration::from_secs(15);
-    let (width, pads, height) = search_best(&tokens, budget);
+    let budget = Duration::from_secs(20);
+    let (width, pre_pads, pads, height) = search_best(&tokens, budget);
     let score = height.max(width + 3);
     eprintln!("chosen width={} height={} score={}", width, height, score);
 
     let mut grid_chars: Vec<Vec<char>> = Vec::with_capacity(height);
     let mut scratch = vec![0u32; width];
-    run(&tokens, &pads, width, &mut scratch, Some(&mut grid_chars));
+    let mut stats = (0u64, 0u64);
+    run(
+        &tokens,
+        &pre_pads,
+        &pads,
+        width,
+        &mut scratch,
+        Some(&mut grid_chars),
+        Some(&mut stats),
+    );
+    eprintln!(
+        "  reactive_fill_cells={} row_break_waste_cells={}",
+        stats.0, stats.1
+    );
 
     let grid: Vec<String> = grid_chars
         .into_iter()
@@ -458,10 +471,12 @@ fn push_row(grid: &mut Vec<Vec<char>>, content: &[char], row_idx: usize, width: 
 
 fn run(
     tokens: &[Tok],
+    pre_pads: &[u8],
     pads: &[u8],
     width: usize,
     col_backticks: &mut [u32],
     mut grid_out: Option<&mut Vec<Vec<char>>>,
+    mut stats: Option<&mut (u64, u64)>, // (reactive_fill_cells, row_break_waste_cells)
 ) -> usize {
     for c in col_backticks.iter_mut() {
         *c = 0;
@@ -498,15 +513,22 @@ fn run(
                     if grid_out.is_some() {
                         content[content_idx] = ' ';
                     }
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.0 += 1;
+                    }
                     pos += 1;
                 }
             }
             Tok::NumBacktick(digits) => {
+                let pre_pad = *pre_pads.get(pad_idx).unwrap_or(&0) as usize;
                 let pad = *pads.get(pad_idx).unwrap_or(&0) as usize;
                 let base_len = digits.len() + 2;
                 let token_len = base_len + pad;
+                let span_len = pre_pad + token_len;
 
-                if token_len > content_width {
+                if span_len > content_width {
+                    // Degenerate: doesn't fit even on a fresh row. Drop
+                    // the padding and place what we can.
                     let placed_len = base_len.min(content_width.saturating_sub(pos));
                     let start = if is_ltr { pos } else { 0 };
                     if placed_len > 0 {
@@ -525,24 +547,36 @@ fn run(
                     pad_idx += 1;
                     i += 1;
                     pos = content_width;
-                } else if token_len <= content_width - pos {
-                    let start_content_idx = if is_ltr {
-                        pos
+                } else if span_len <= content_width - pos {
+                    let token_start = if is_ltr {
+                        pos + pre_pad
                     } else {
-                        content_width - pos - token_len
+                        content_width - pos - pre_pad - token_len
                     };
-                    col_backticks[start_content_idx + 1] += 1;
-                    col_backticks[start_content_idx + token_len] += 1;
+                    col_backticks[token_start + 1] += 1;
+                    col_backticks[token_start + token_len] += 1;
                     if grid_out.is_some() {
                         let visual = build_visual(digits, pad, is_ltr);
                         for (k, ch) in visual.into_iter().enumerate() {
-                            content[start_content_idx + k] = ch;
+                            content[token_start + k] = ch;
+                        }
+                        if is_ltr {
+                            for k in 0..pre_pad {
+                                content[pos + k] = ' ';
+                            }
+                        } else {
+                            for k in 0..pre_pad {
+                                content[token_start + token_len + k] = ' ';
+                            }
                         }
                     }
-                    pos += token_len;
+                    pos += span_len;
                     pad_idx += 1;
                     i += 1;
                 } else {
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.1 += (content_width - pos) as u64;
+                    }
                     pos = content_width;
                 }
             }
@@ -570,11 +604,28 @@ fn run(
     row_idx
 }
 
-fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
+/// Construction heuristic. For each number token we jointly choose:
+///   - `pre_pad`: filler spaces inserted *before* the token (shifts where
+///     its opening backtick lands)
+///   - `post_pad`: filler spaces inserted *inside*, before the closing
+///     backtick (shifts where the closing backtick lands)
+///
+/// Every number token touches exactly two columns (open + close
+/// backtick). Rather than just trying to dodge bad-parity columns for
+/// the *following* run (which barely helps once that run gets long --
+/// shifting a long run's start doesn't change its ~50% expected hit
+/// rate against an effectively random parity pattern), we also prefer
+/// pad choices where the touched columns are *already* odd-parity: that
+/// flips them back to even ("healing" them) instead of flipping a fresh
+/// even column to odd ("poisoning" it). Over ~1000 number tokens this
+/// steadily drives down the fraction of poisoned columns, which is what
+/// actually determines how often bare tokens need a reactive filler.
+fn greedy_pads(tokens: &[Tok], width: usize, max_pre: u8, max_pad: u8) -> (Vec<u8>, Vec<u8>) {
     let n = num_token_count(tokens);
+    let mut pre_pads = vec![0u8; n];
     let mut pads = vec![0u8; n];
     if width < 3 {
-        return pads;
+        return (pre_pads, pads);
     }
     let content_width = width - 2;
 
@@ -597,7 +648,6 @@ fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
             }
             Tok::NumBacktick(digits) => {
                 let base_len = digits.len() + 2;
-                let mut chosen_pad = 0u8;
 
                 let mut run_len = 0usize;
                 while i + 1 + run_len < tokens.len()
@@ -609,63 +659,69 @@ fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
                     }
                 }
 
-                if run_len > 0 {
-                    let mut best_conflicts = usize::MAX;
-                    let mut best_len_used = usize::MAX;
-                    for cand in 0..=max_pad {
-                        let len = base_len + cand as usize;
-                        if pos + len > content_width {
-                            break;
-                        }
-                        let next_pos = pos + len;
-                        if next_pos >= content_width {
+                let mut best: Option<(i64, usize, u8, u8)> = None; // (score, total_pad, pre, post)
+                for pre in 0..=max_pre {
+                    for post in 0..=max_pad {
+                        let token_len = base_len + post as usize;
+                        let span = pre as usize + token_len;
+                        if pos + span > content_width {
                             continue;
                         }
+                        let token_start = if is_ltr {
+                            pos + pre as usize
+                        } else {
+                            content_width - pos - pre as usize - token_len
+                        };
+                        let open_col = token_start + 1;
+                        let close_col = token_start + token_len;
+                        let heal = (col_backticks[open_col] % 2 != 0) as i64
+                            + (col_backticks[close_col] % 2 != 0) as i64;
+
+                        let next_pos = pos + span;
                         let mut conflicts = 0usize;
-                        let mut p = next_pos;
-                        let mut checked = 0usize;
-                        while p < content_width && checked < run_len {
-                            let content_idx = if is_ltr { p } else { content_width - 1 - p };
-                            let column = content_idx + 1;
-                            if col_backticks[column] % 2 != 0 {
-                                conflicts += 1;
+                        if next_pos < content_width {
+                            let mut p = next_pos;
+                            let mut checked = 0usize;
+                            while p < content_width && checked < run_len {
+                                let content_idx = if is_ltr { p } else { content_width - 1 - p };
+                                let column = content_idx + 1;
+                                if col_backticks[column] % 2 != 0 {
+                                    conflicts += 1;
+                                }
+                                p += 1;
+                                checked += 1;
                             }
-                            p += 1;
-                            checked += 1;
                         }
-                        if conflicts < best_conflicts
-                            || (conflicts == best_conflicts && len < best_len_used)
-                        {
-                            best_conflicts = conflicts;
-                            best_len_used = len;
-                            chosen_pad = cand;
-                        }
-                        if conflicts == 0 {
-                            break;
+
+                        let total_pad = pre as usize + post as usize;
+                        // A heal is only worth paying pre_pad for if it's
+                        // expected to save more future reactive-fill cells
+                        // than it costs now. Weight = 1 (a heal saves
+                        // ~1 future cell in expectation); pre_pad and
+                        // near-term conflicts are certain/likely costs.
+                        let score = conflicts as i64 + total_pad as i64 - heal * 2;
+                        let cand = (score, total_pad, pre, post);
+                        if best.map_or(true, |b| cand < b) {
+                            best = Some(cand);
                         }
                     }
                 }
 
-                let mut token_len = base_len + chosen_pad as usize;
-                if token_len > content_width {
-                    chosen_pad = 0;
-                    token_len = base_len;
-                }
+                let (_, _, chosen_pre, chosen_post) = best.unwrap_or((0, 0, 0, 0));
+                let token_len = base_len + chosen_post as usize;
+                let span = chosen_pre as usize + token_len;
 
-                if token_len <= content_width.saturating_sub(pos) {
-                    let visual = build_visual(digits, chosen_pad as usize, is_ltr);
-                    let start_content_idx = if is_ltr {
-                        pos
+                if span <= content_width.saturating_sub(pos) {
+                    let token_start = if is_ltr {
+                        pos + chosen_pre as usize
                     } else {
-                        content_width - pos - token_len
+                        content_width - pos - chosen_pre as usize - token_len
                     };
-                    for (k, ch) in visual.into_iter().enumerate() {
-                        if ch == '`' {
-                            col_backticks[start_content_idx + k + 1] += 1;
-                        }
-                    }
-                    pos += token_len;
-                    pads[pad_idx] = chosen_pad;
+                    col_backticks[token_start + 1] += 1;
+                    col_backticks[token_start + token_len] += 1;
+                    pos += span;
+                    pre_pads[pad_idx] = chosen_pre;
+                    pads[pad_idx] = chosen_post;
                     pad_idx += 1;
                     i += 1;
                 } else {
@@ -678,7 +734,7 @@ fn greedy_pads(tokens: &[Tok], width: usize, max_pad: u8) -> Vec<u8> {
             pos = 0;
         }
     }
-    pads
+    (pre_pads, pads)
 }
 
 struct Rng(u64);
@@ -705,20 +761,32 @@ impl Rng {
 fn anneal(
     tokens: &[Tok],
     width: usize,
+    init_pre_pads: Vec<u8>,
     init_pads: Vec<u8>,
+    max_pre: u8,
     max_pad: u8,
     deadline: Instant,
     rng: &mut Rng,
-) -> (Vec<u8>, usize) {
+) -> (Vec<u8>, Vec<u8>, usize) {
     let mut col_backticks = vec![0u32; width];
+    let mut pre_pads = init_pre_pads;
     let mut pads = init_pads;
     let n = pads.len();
-    let mut cur_height = run(tokens, &pads, width, &mut col_backticks, None);
+    let mut cur_height = run(
+        tokens,
+        &pre_pads,
+        &pads,
+        width,
+        &mut col_backticks,
+        None,
+        None,
+    );
+    let mut best_pre_pads = pre_pads.clone();
     let mut best_pads = pads.clone();
     let mut best_height = cur_height;
 
     if n == 0 {
-        return (pads, cur_height);
+        return (pre_pads, pads, cur_height);
     }
 
     let t0 = 3.0_f64;
@@ -739,9 +807,10 @@ fn anneal(
         let frac = (start.elapsed().as_secs_f64() / total).min(1.0);
         let temp = t0 * (t1 / t0).powf(frac);
 
-        let use_block = rng.next_f64() < 0.5;
+        let roll = rng.next_f64();
 
-        if use_block {
+        if roll < 0.35 {
+            // block move on `pads`
             let block_len = 4 + rng.next_usize(60);
             let start_i = rng.next_usize(n);
             let end_i = (start_i + block_len).min(n);
@@ -750,24 +819,56 @@ fn anneal(
                 pads[k] = rng.next_usize(max_pad as usize + 1) as u8;
             }
 
-            let new_height = run(tokens, &pads, width, &mut col_backticks, None);
-            let delta = new_height as f64 - cur_height as f64;
-            let accept = if new_height <= cur_height {
-                true
-            } else {
-                rng.next_f64() < (-delta / temp.max(1e-9)).exp()
-            };
-
-            if accept {
+            let new_height = run(
+                tokens,
+                &pre_pads,
+                &pads,
+                width,
+                &mut col_backticks,
+                None,
+                None,
+            );
+            if accept_move(new_height, cur_height, temp, rng) {
                 cur_height = new_height;
                 if cur_height < best_height {
                     best_height = cur_height;
                     best_pads = pads.clone();
+                    best_pre_pads = pre_pads.clone();
                 }
             } else {
                 pads[start_i..end_i].copy_from_slice(&saved);
             }
-        } else {
+        } else if roll < 0.55 {
+            // block move on `pre_pads`
+            let block_len = 4 + rng.next_usize(60);
+            let start_i = rng.next_usize(n);
+            let end_i = (start_i + block_len).min(n);
+            let saved: Vec<u8> = pre_pads[start_i..end_i].to_vec();
+            for k in start_i..end_i {
+                pre_pads[k] = rng.next_usize(max_pre as usize + 1) as u8;
+            }
+
+            let new_height = run(
+                tokens,
+                &pre_pads,
+                &pads,
+                width,
+                &mut col_backticks,
+                None,
+                None,
+            );
+            if accept_move(new_height, cur_height, temp, rng) {
+                cur_height = new_height;
+                if cur_height < best_height {
+                    best_height = cur_height;
+                    best_pads = pads.clone();
+                    best_pre_pads = pre_pads.clone();
+                }
+            } else {
+                pre_pads[start_i..end_i].copy_from_slice(&saved);
+            }
+        } else if roll < 0.8 {
+            // single-token move on `pads`
             let j = rng.next_usize(n);
             let old_val = pads[j];
             let new_val = rng.next_usize(max_pad as usize + 1) as u8;
@@ -776,32 +877,72 @@ fn anneal(
             }
             pads[j] = new_val;
 
-            let new_height = run(tokens, &pads, width, &mut col_backticks, None);
-            let delta = new_height as f64 - cur_height as f64;
-
-            let accept = if new_height <= cur_height {
-                true
-            } else {
-                rng.next_f64() < (-delta / temp.max(1e-9)).exp()
-            };
-
-            if accept {
+            let new_height = run(
+                tokens,
+                &pre_pads,
+                &pads,
+                width,
+                &mut col_backticks,
+                None,
+                None,
+            );
+            if accept_move(new_height, cur_height, temp, rng) {
                 cur_height = new_height;
                 if cur_height < best_height {
                     best_height = cur_height;
                     best_pads = pads.clone();
+                    best_pre_pads = pre_pads.clone();
                 }
             } else {
                 pads[j] = old_val;
             }
+        } else {
+            // single-token move on `pre_pads`
+            let j = rng.next_usize(n);
+            let old_val = pre_pads[j];
+            let new_val = rng.next_usize(max_pre as usize + 1) as u8;
+            if new_val == old_val {
+                continue;
+            }
+            pre_pads[j] = new_val;
+
+            let new_height = run(
+                tokens,
+                &pre_pads,
+                &pads,
+                width,
+                &mut col_backticks,
+                None,
+                None,
+            );
+            if accept_move(new_height, cur_height, temp, rng) {
+                cur_height = new_height;
+                if cur_height < best_height {
+                    best_height = cur_height;
+                    best_pads = pads.clone();
+                    best_pre_pads = pre_pads.clone();
+                }
+            } else {
+                pre_pads[j] = old_val;
+            }
         }
     }
 
-    (best_pads, best_height)
+    (best_pre_pads, best_pads, best_height)
 }
 
-fn search_best(tokens: &[Tok], total_budget: Duration) -> (usize, Vec<u8>, usize) {
-    let max_pad: u8 = 4;
+fn accept_move(new_height: usize, cur_height: usize, temp: f64, rng: &mut Rng) -> bool {
+    if new_height <= cur_height {
+        true
+    } else {
+        let delta = new_height as f64 - cur_height as f64;
+        rng.next_f64() < (-delta / temp.max(1e-9)).exp()
+    }
+}
+
+fn search_best(tokens: &[Tok], total_budget: Duration) -> (usize, Vec<u8>, Vec<u8>, usize) {
+    let max_pre: u8 = 2;
+    let max_pad: u8 = 3;
 
     let total_chars: usize = tokens
         .iter()
@@ -814,13 +955,13 @@ fn search_best(tokens: &[Tok], total_budget: Duration) -> (usize, Vec<u8>, usize
     let lo = ideal.saturating_sub(25).max(8);
     let hi = ideal + 35;
 
-    let mut scored: Vec<(usize, usize, Vec<u8>, usize)> = Vec::new();
+    let mut scored: Vec<(usize, usize, Vec<u8>, Vec<u8>, usize)> = Vec::new();
     for width in lo..=hi {
-        let pads = greedy_pads(tokens, width, max_pad);
+        let (pre_pads, pads) = greedy_pads(tokens, width, max_pre, max_pad);
         let mut cb = vec![0u32; width];
-        let height = run(tokens, &pads, width, &mut cb, None);
+        let height = run(tokens, &pre_pads, &pads, width, &mut cb, None, None);
         let score = height.max(width + 3);
-        scored.push((score, width, pads, height));
+        scored.push((score, width, pre_pads, pads, height));
     }
     scored.sort_by_key(|x| x.0);
     scored.truncate(6);
@@ -828,19 +969,21 @@ fn search_best(tokens: &[Tok], total_budget: Duration) -> (usize, Vec<u8>, usize
     let mut rng = Rng::new(0xC0FFEE_u64);
     let per_candidate = total_budget / (scored.len() as u32).max(1);
 
-    let mut best: Option<(usize, usize, Vec<u8>, usize)> = None;
-    for (_, width, pads0, _height0) in scored {
+    let mut best: Option<(usize, usize, Vec<u8>, Vec<u8>, usize)> = None;
+    for (_, width, pre_pads0, pads0, _height0) in scored {
         let deadline = Instant::now() + per_candidate;
-        let (pads, height) = anneal(tokens, width, pads0, max_pad, deadline, &mut rng);
+        let (pre_pads, pads, height) = anneal(
+            tokens, width, pre_pads0, pads0, max_pre, max_pad, deadline, &mut rng,
+        );
         let score = height.max(width + 3);
         eprintln!("  width={} height={} score={}", width, height, score);
         if best.as_ref().map_or(true, |b| score < b.0) {
-            best = Some((score, width, pads, height));
+            best = Some((score, width, pre_pads, pads, height));
         }
     }
 
-    let (_, width, pads, height) = best.unwrap();
-    (width, pads, height)
+    let (_, width, pre_pads, pads, height) = best.unwrap();
+    (width, pre_pads, pads, height)
 }
 
 fn add_border(grid: &[String]) -> Vec<String> {
